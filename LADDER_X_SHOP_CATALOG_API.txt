@@ -1,0 +1,253 @@
+BEGIN;
+SET LOCAL lock_timeout='10s';
+DO $guard$
+BEGIN
+  IF current_user <> 'postgres'
+     OR to_regprocedure('ladder_authz.is_owner()') IS NULL
+     OR to_regprocedure('ladder_authz.validate_settings(text,jsonb)') IS NULL
+     OR to_regclass('ladder_private.reward_config_versions') IS NULL
+     OR to_regprocedure('public.ladder_reward_center_state()') IS NULL
+     OR to_regprocedure('public.ladder_store_review_visibility(boolean)') IS NULL
+  THEN RAISE EXCEPTION 'SHOP_PREREQUISITES_MISSING'; END IF;
+END; $guard$;
+
+-- Catalogue-only preview; no payments, entitlements, GM balance or game changes.
+CREATE TABLE IF NOT EXISTS ladder_private.shop_catalog_config (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+  version integer NOT NULL CHECK(version>0),
+  settings jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ladder_private.shop_catalog_changes (
+  version integer PRIMARY KEY,
+  actor uuid NOT NULL,
+  before_settings jsonb NOT NULL,
+  after_settings jsonb NOT NULL,
+  changed_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE ladder_private.shop_catalog_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ladder_private.shop_catalog_changes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON ladder_private.shop_catalog_config,ladder_private.shop_catalog_changes FROM PUBLIC,anon,authenticated,service_role;
+
+INSERT INTO ladder_private.shop_catalog_config(version,settings) VALUES(1,
+'{"tiers":{"FREE":{"price_won":0,"banner_ads":true,"visible":true},
+"GOLD":{"price_won":2900,"banner_ads":true,"visible":true},
+"PREMIUM":{"price_won":4900,"banner_ads":false,"visible":true},
+"VIP":{"price_won":8900,"banner_ads":false,"visible":true}},
+"gm_products":[{"id":"gm_20000","amount":20000,"price_won":900,"visible":true},
+{"id":"gm_60000","amount":60000,"price_won":1900,"visible":true},
+{"id":"gm_100000","amount":100000,"price_won":2900,"visible":true},
+{"id":"gm_200000","amount":200000,"price_won":4900,"visible":true},
+{"id":"gm_400000","amount":400000,"price_won":8900,"visible":true},
+{"id":"gm_1000000","amount":1000000,"price_won":19900,"visible":true}],
+"items":[{"id":"profile_style","name":"프로필 꾸미기","description":"추가 예정","price_label":"가격 미정","visible":true}]}'::jsonb)
+ON CONFLICT(singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION ladder_authz.shop_valid_int(v jsonb, minimum integer)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path='' AS $$
+BEGIN
+  IF jsonb_typeof(v) IS DISTINCT FROM 'number' OR (v::text) !~ '^(0|[1-9][0-9]{0,9})$' THEN RETURN false; END IF;
+  RETURN (v::text)::numeric BETWEEN minimum AND 1000000000;
+END; $$;
+CREATE OR REPLACE FUNCTION ladder_authz.validate_shop_settings(j jsonb)
+RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path='' AS $$
+DECLARE k text; v jsonb; a jsonb; ids text[];
+BEGIN
+  IF jsonb_typeof(j) IS DISTINCT FROM 'object' OR octet_length(j::text)>64000
+     OR NOT (j ?& ARRAY['tiers','gm_products','items'])
+  THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+  IF (SELECT count(*) FROM jsonb_object_keys(j))<>3
+     OR jsonb_typeof(j->'tiers') IS DISTINCT FROM 'object'
+     OR jsonb_typeof(j->'gm_products') IS DISTINCT FROM 'array'
+     OR jsonb_typeof(j->'items') IS DISTINCT FROM 'array'
+  THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+  IF (SELECT count(*) FROM jsonb_object_keys(j->'tiers'))<>4
+     OR jsonb_array_length(j->'gm_products')>30 OR jsonb_array_length(j->'items')>30
+  THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+  FOREACH k IN ARRAY ARRAY['FREE','GOLD','PREMIUM','VIP'] LOOP
+    v:=j->'tiers'->k;
+    IF jsonb_typeof(v) IS DISTINCT FROM 'object' OR NOT (v ?& ARRAY['price_won','banner_ads','visible'])
+    THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+    IF (SELECT count(*) FROM jsonb_object_keys(v))<>3
+      OR NOT ladder_authz.shop_valid_int(v->'price_won',CASE WHEN k='FREE' THEN 0 ELSE 1 END)
+      OR jsonb_typeof(v->'banner_ads') IS DISTINCT FROM 'boolean'
+      OR jsonb_typeof(v->'visible') IS DISTINCT FROM 'boolean'
+      OR (k='FREE' AND (v->'price_won'<>'0'::jsonb OR v->'visible'<>'true'::jsonb))
+    THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+  END LOOP;
+  FOREACH k IN ARRAY ARRAY['gm_products','items'] LOOP
+    ids:=ARRAY[]::text[];
+    a:=j->k;
+    FOR v IN SELECT value FROM jsonb_array_elements(a) LOOP
+      IF jsonb_typeof(v) IS DISTINCT FROM 'object'
+        OR jsonb_typeof(v->'id') IS DISTINCT FROM 'string'
+        OR (v->>'id') !~ '^[a-z0-9_]{1,64}$'
+        OR (v->>'id')=ANY(ids)
+        OR jsonb_typeof(v->'visible') IS DISTINCT FROM 'boolean'
+      THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+      ids:=array_append(ids,v->>'id');
+      IF k='gm_products' THEN
+        IF NOT (v ?& ARRAY['id','amount','price_won','visible'])
+          OR (SELECT count(*) FROM jsonb_object_keys(v))<>4
+          OR NOT ladder_authz.shop_valid_int(v->'amount',1)
+          OR NOT ladder_authz.shop_valid_int(v->'price_won',1)
+        THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+      ELSE
+        IF NOT (v ?& ARRAY['id','name','description','price_label','visible'])
+          OR (SELECT count(*) FROM jsonb_object_keys(v))<>5
+          OR jsonb_typeof(v->'name') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(v->'description') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(v->'price_label') IS DISTINCT FROM 'string'
+          OR char_length(btrim(v->>'name')) NOT BETWEEN 1 AND 60
+          OR char_length(v->>'description')>200
+          OR char_length(btrim(v->>'price_label')) NOT BETWEEN 1 AND 40
+        THEN RAISE EXCEPTION 'INVALID_SHOP_SETTINGS'; END IF;
+      END IF;
+    END LOOP;
+  END LOOP;
+END; $$;
+
+CREATE OR REPLACE FUNCTION ladder_authz.shop_payload(p_admin boolean)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path='' AS $$
+DECLARE c ladder_private.shop_catalog_config%ROWTYPE; d jsonb; dv integer; tier text; s jsonb;
+BEGIN
+  IF auth.uid() IS NULL OR (p_admin AND ladder_authz.is_owner() IS NOT TRUE)
+    THEN RAISE EXCEPTION 'OWNER_OR_USER_REQUIRED' USING ERRCODE='42501'; END IF;
+  SELECT membership_tier::text INTO tier FROM public.profiles WHERE id=auth.uid();
+  IF tier IS NULL OR tier NOT IN ('FREE','GOLD','PREMIUM','VIP')
+    THEN RAISE EXCEPTION 'PROFILE_REQUIRED' USING ERRCODE='42501'; END IF;
+  SELECT * INTO STRICT c FROM ladder_private.shop_catalog_config WHERE singleton;
+  SELECT version,settings INTO STRICT dv,d FROM ladder_private.reward_config_versions ORDER BY version DESC LIMIT 1;
+  PERFORM ladder_authz.validate_settings('daily',d);
+  s:=c.settings;
+  IF NOT p_admin THEN
+    s:=jsonb_build_object(
+      'tiers',(SELECT jsonb_object_agg(key,value) FROM jsonb_each(s->'tiers') WHERE value->'visible'='true'::jsonb),
+      'gm_products',(SELECT coalesce(jsonb_agg(value ORDER BY ord),'[]'::jsonb) FROM jsonb_array_elements(s->'gm_products') WITH ORDINALITY e(value,ord) WHERE value->'visible'='true'::jsonb),
+      'items',(SELECT coalesce(jsonb_agg(value ORDER BY ord),'[]'::jsonb) FROM jsonb_array_elements(s->'items') WITH ORDINALITY e(value,ord) WHERE value->'visible'='true'::jsonb));
+  END IF;
+  RETURN jsonb_build_object('version',c.version,'settings',s,'daily_version',dv,'daily_gm',d,
+    'membership_tier',tier,'membership_expires_at',NULL,'membership_days',30,
+    'payment_enabled',false,'claim_enabled',false);
+END; $$;
+CREATE OR REPLACE FUNCTION ladder_authz.shop_state()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=''
+AS $$ SELECT ladder_authz.shop_payload(false); $$;
+CREATE OR REPLACE FUNCTION ladder_authz.shop_admin_get()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=''
+AS $$ SELECT ladder_authz.shop_payload(true); $$;
+CREATE OR REPLACE FUNCTION ladder_authz.shop_admin_save(p_expected_version integer,p_settings jsonb)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path='' AS $$
+DECLARE c ladder_private.shop_catalog_config%ROWTYPE; u uuid:=auth.uid();
+BEGIN
+  IF u IS NULL OR ladder_authz.is_owner() IS NOT TRUE
+    THEN RAISE EXCEPTION 'OWNER_ONLY' USING ERRCODE='42501'; END IF;
+  PERFORM ladder_authz.validate_shop_settings(p_settings);
+  SELECT * INTO STRICT c FROM ladder_private.shop_catalog_config WHERE singleton FOR UPDATE;
+  IF p_expected_version IS DISTINCT FROM c.version THEN RAISE EXCEPTION 'STALE_VERSION'; END IF;
+  IF c.settings IS DISTINCT FROM p_settings THEN
+    UPDATE ladder_private.shop_catalog_config SET version=c.version+1,settings=p_settings,updated_at=now() WHERE singleton;
+    INSERT INTO ladder_private.shop_catalog_changes(version,actor,before_settings,after_settings) VALUES(c.version+1,u,c.settings,p_settings);
+  END IF;
+  RETURN ladder_authz.shop_payload(true);
+END; $$;
+CREATE OR REPLACE FUNCTION public.ladder_shop_state()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path=''
+AS $$ SELECT ladder_authz.shop_state(); $$;
+CREATE OR REPLACE FUNCTION public.ladder_shop_admin_get()
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path=''
+AS $$ SELECT ladder_authz.shop_admin_get(); $$;
+CREATE OR REPLACE FUNCTION public.ladder_shop_admin_save(p_expected_version integer,p_settings jsonb)
+RETURNS jsonb LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=''
+AS $$ SELECT ladder_authz.shop_admin_save(p_expected_version,p_settings); $$;
+REVOKE ALL ON FUNCTION ladder_authz.shop_valid_int(jsonb,integer),ladder_authz.validate_shop_settings(jsonb),ladder_authz.shop_payload(boolean) FROM PUBLIC,anon,authenticated,service_role;
+DO $permissions$
+DECLARE f text;
+BEGIN
+  FOREACH f IN ARRAY ARRAY['ladder_authz.shop_state()','ladder_authz.shop_admin_get()','ladder_authz.shop_admin_save(integer,jsonb)','public.ladder_shop_state()','public.ladder_shop_admin_get()','public.ladder_shop_admin_save(integer,jsonb)'] LOOP
+    EXECUTE 'REVOKE ALL ON FUNCTION '||f||' FROM PUBLIC,anon,authenticated,service_role';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION '||f||' TO authenticated';
+    IF has_function_privilege('anon',f,'EXECUTE') OR NOT has_function_privilege('authenticated',f,'EXECUTE') THEN RAISE EXCEPTION 'SHOP_RPC_PRIVILEGE'; END IF;
+  END LOOP;
+  IF has_table_privilege('authenticated','ladder_private.shop_catalog_config','SELECT,INSERT,UPDATE,DELETE')
+     OR has_table_privilege('anon','ladder_private.shop_catalog_config','SELECT,INSERT,UPDATE,DELETE')
+     OR has_table_privilege('authenticated','ladder_private.shop_catalog_changes','SELECT,INSERT,UPDATE,DELETE')
+     OR has_table_privilege('anon','ladder_private.shop_catalog_changes','SELECT,INSERT,UPDATE,DELETE')
+  THEN RAISE EXCEPTION 'SHOP_TABLE_PRIVILEGE'; END IF;
+END; $permissions$;
+
+-- Roll back every temporary edit; preserve any existing administrator configuration.
+DO $test$
+DECLARE o uuid; m uuid; c ladder_private.shop_catalog_config%ROWTYPE; edited jsonb; r jsonb; n bigint; denied boolean;
+BEGIN
+  SELECT user_id INTO STRICT o FROM ladder_private.admin_roles WHERE role='OWNER';
+  SELECT id INTO m FROM public.profiles WHERE id<>o AND membership_tier::text IN ('FREE','GOLD','PREMIUM','VIP') ORDER BY id LIMIT 1;
+  SELECT * INTO STRICT c FROM ladder_private.shop_catalog_config WHERE singleton;
+  SELECT count(*) INTO n FROM ladder_private.shop_catalog_changes;
+  PERFORM ladder_authz.validate_shop_settings(c.settings);
+  PERFORM set_config('ladder.shop_test_owner',o::text,true);
+  PERFORM set_config('ladder.shop_test_member',coalesce(m::text,''),true);
+  BEGIN
+    PERFORM set_config('request.jwt.claim.sub',o::text,true);
+    PERFORM set_config('request.jwt.claims',jsonb_build_object('sub',o,'role','authenticated')::text,true);
+    r:=public.ladder_shop_admin_get();
+    IF r->'payment_enabled' IS DISTINCT FROM 'false'::jsonb OR r->'claim_enabled' IS DISTINCT FROM 'false'::jsonb
+       OR r->'daily_gm' IS DISTINCT FROM (SELECT settings FROM ladder_private.reward_config_versions ORDER BY version DESC LIMIT 1)
+    THEN RAISE EXCEPTION 'SHOP_STATE_TEST'; END IF;
+    edited:=jsonb_set(c.settings,'{tiers,GOLD,visible}',to_jsonb(NOT (c.settings#>>'{tiers,GOLD,visible}')::boolean));
+    r:=public.ladder_shop_admin_save(c.version,edited);
+    IF (r->>'version')::integer<>c.version+1 OR r->'settings' IS DISTINCT FROM edited THEN RAISE EXCEPTION 'SHOP_SAVE_TEST'; END IF;
+    r:=public.ladder_shop_admin_save(c.version+1,edited);
+    IF (r->>'version')::integer<>c.version+1 THEN RAISE EXCEPTION 'SHOP_IDEMPOTENCY_TEST'; END IF;
+    denied:=false;
+    BEGIN
+      PERFORM public.ladder_shop_admin_save(c.version,edited);
+    EXCEPTION WHEN raise_exception THEN
+      IF SQLERRM<>'STALE_VERSION' THEN RAISE; END IF;
+      denied:=true;
+    END;
+    IF NOT denied THEN RAISE EXCEPTION 'SHOP_STALE_TEST'; END IF;
+    IF m IS NOT NULL THEN
+      PERFORM set_config('request.jwt.claim.sub',m::text,true);
+      PERFORM set_config('request.jwt.claims',jsonb_build_object('sub',m,'role','authenticated')::text,true);
+      r:=public.ladder_shop_state();
+      IF (r->'settings'->'tiers' ? 'GOLD') IS DISTINCT FROM (edited#>>'{tiers,GOLD,visible}')::boolean THEN RAISE EXCEPTION 'SHOP_VISIBILITY_TEST'; END IF;
+      denied:=false;
+      BEGIN PERFORM public.ladder_shop_admin_get(); EXCEPTION WHEN insufficient_privilege THEN denied:=true; END;
+      IF NOT denied THEN RAISE EXCEPTION 'SHOP_OWNER_TEST'; END IF;
+      denied:=false;
+      BEGIN PERFORM public.ladder_shop_admin_save(c.version+1,edited); EXCEPTION WHEN insufficient_privilege THEN denied:=true; END;
+      IF NOT denied THEN RAISE EXCEPTION 'SHOP_OWNER_SAVE_TEST'; END IF;
+    END IF;
+    RAISE EXCEPTION 'ROLLBACK_SHOP_TEST' USING ERRCODE='LX924';
+  EXCEPTION WHEN SQLSTATE 'LX924' THEN NULL;
+  END;
+  IF c.version IS DISTINCT FROM (SELECT version FROM ladder_private.shop_catalog_config WHERE singleton)
+     OR c.settings IS DISTINCT FROM (SELECT settings FROM ladder_private.shop_catalog_config WHERE singleton)
+     OR n IS DISTINCT FROM (SELECT count(*) FROM ladder_private.shop_catalog_changes) THEN RAISE EXCEPTION 'SHOP_ROLLBACK_TEST'; END IF;
+END; $test$;
+-- Verify actual authenticated API access (not only a postgres session).
+SET LOCAL ROLE authenticated;
+DO $rpc$
+DECLARE o uuid:=current_setting('ladder.shop_test_owner')::uuid;
+  m uuid:=nullif(current_setting('ladder.shop_test_member'),'')::uuid; r jsonb;
+BEGIN
+  PERFORM set_config('request.jwt.claim.sub',o::text,true);
+  PERFORM set_config('request.jwt.claims',jsonb_build_object('sub',o,'role','authenticated')::text,true);
+  r:=public.ladder_shop_admin_get();
+  IF r->'payment_enabled' IS DISTINCT FROM 'false'::jsonb THEN RAISE EXCEPTION 'SHOP_AUTH_RPC'; END IF;
+  r:=public.ladder_shop_state();
+  IF r->'claim_enabled' IS DISTINCT FROM 'false'::jsonb THEN RAISE EXCEPTION 'SHOP_AUTH_RPC'; END IF;
+  IF m IS NOT NULL THEN
+    PERFORM set_config('request.jwt.claim.sub',m::text,true);
+    PERFORM set_config('request.jwt.claims',jsonb_build_object('sub',m,'role','authenticated')::text,true);
+    r:=public.ladder_shop_state();
+    BEGIN PERFORM public.ladder_shop_admin_get(); RAISE EXCEPTION 'SHOP_AUTH_OWNER_DENIAL';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+    BEGIN PERFORM public.ladder_shop_admin_save(1,'{}'::jsonb); RAISE EXCEPTION 'SHOP_AUTH_WRITE_DENIAL';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  END IF;
+END; $rpc$;
+RESET ROLE;
+COMMIT;
+SELECT 'SHOP CATALOG API READY' AS result;
